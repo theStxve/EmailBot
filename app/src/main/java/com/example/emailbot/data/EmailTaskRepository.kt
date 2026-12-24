@@ -1,6 +1,7 @@
 package com.example.emailbot.data
 
 import android.content.Context
+import android.util.Log
 import androidx.datastore.preferences.core.MutablePreferences
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
@@ -12,8 +13,11 @@ import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 
 private val Context.taskDataStore by preferencesDataStore(name = "email_tasks")
-private val TASKS_KEY = stringPreferencesKey("tasks_json")
+internal val TASKS_KEY = stringPreferencesKey("tasks_json")
 private val LOGS_KEY  = stringPreferencesKey("logs_json")
+
+/** Raw text of a task list that could not be read, kept before it is overwritten. */
+internal val UNREADABLE_TASKS_KEY = stringPreferencesKey("tasks_json_unreadable")
 
 private const val MAX_LOGS = 200
 
@@ -25,8 +29,21 @@ private val json = Json {
 private val taskListSerializer = ListSerializer(EmailTask.serializer())
 private val logListSerializer  = ListSerializer(EmailLog.serializer())
 
-private fun decodeTasks(raw: String?): List<EmailTask> =
-    raw?.let { runCatching { json.decodeFromString(taskListSerializer, it) }.getOrNull() } ?: emptyList()
+private fun decodeTasksOrNull(raw: String): List<EmailTask>? =
+    runCatching { json.decodeFromString(taskListSerializer, raw) }.getOrNull()
+
+private fun decodeTasks(raw: String?): List<EmailTask> = raw?.let(::decodeTasksOrNull) ?: emptyList()
+
+/** Applies [block] to the stored list. If that list is unreadable, its text is set aside first. */
+internal fun MutablePreferences.editTaskList(block: (List<EmailTask>) -> List<EmailTask>) {
+    val raw = this[TASKS_KEY]
+    val current = raw?.let(::decodeTasksOrNull)
+    if (raw != null && current == null) {
+        Log.e("EmailTaskRepository", "Stored tasks are unreadable, keeping a copy of the raw text")
+        this[UNREADABLE_TASKS_KEY] = raw
+    }
+    this[TASKS_KEY] = json.encodeToString(taskListSerializer, block(current ?: emptyList()))
+}
 
 private fun decodeLogs(raw: String?): List<EmailLog> =
     raw?.let { runCatching { json.decodeFromString(logListSerializer, it) }.getOrNull() } ?: emptyList()
@@ -53,11 +70,7 @@ class EmailTaskRepository(context: Context) {
     suspend fun getActiveTasks(): List<EmailTask> = getAll().filter { it.isActive }
 
     private suspend fun editTasks(block: (List<EmailTask>) -> List<EmailTask>) {
-        dataStore.edit { prefs -> prefs.writeTasks(block(decodeTasks(prefs[TASKS_KEY]))) }
-    }
-
-    private fun MutablePreferences.writeTasks(list: List<EmailTask>) {
-        this[TASKS_KEY] = json.encodeToString(taskListSerializer, list)
+        dataStore.edit { prefs -> prefs.editTaskList(block) }
     }
 
     /** Inserts (id == 0) or replaces a task. Returns the task with its final id. */

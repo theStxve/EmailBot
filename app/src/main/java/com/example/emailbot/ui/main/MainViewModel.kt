@@ -12,6 +12,9 @@ import com.example.emailbot.data.EmailTaskRepository
 import com.example.emailbot.data.ScheduleType
 import com.example.emailbot.data.SmtpSettings
 import com.example.emailbot.data.SmtpSettingsRepository
+import com.example.emailbot.data.hasSameScheduleAs
+import com.example.emailbot.data.isRecurring
+import com.example.emailbot.data.isSameMailAs
 import com.example.emailbot.scheduler.EmailScheduler
 import com.example.emailbot.scheduler.EmailSchedulerService
 import com.example.emailbot.util.AttachmentHelper
@@ -53,6 +56,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     init {
         viewModelScope.launch(Dispatchers.IO) {
             smtpRepo.encryptLegacyPasswords()
+            // A force stop or a restored backup leaves active tasks without alarms.
+            EmailScheduler.rescheduleAll(app, checkMissed = true)
             EmailSchedulerService.sync(app)
         }
     }
@@ -66,8 +71,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun saveTask(task: EmailTask) {
         viewModelScope.launch(Dispatchers.IO) {
+            val old = if (task.id == 0) null else repo.getById(task.id)
             val saved = repo.save(task)
+            // A send that still waits (e.g. for Wi-Fi) belongs to the old version of the task.
+            val wasWaiting = old != null && EmailScheduler.cancelWaitingSend(app, saved.id)
             EmailScheduler.schedule(app, saved)
+            if (wasWaiting && saved.isRecurring && saved.hasSameScheduleAs(old)) {
+                // Only the mail or its conditions changed: the run that is due still goes out.
+                EmailScheduler.enqueueSend(app, saved, manual = false)
+            }
             afterChange()
             _messages.send(if (task.id == 0) "E-Mail geplant" else "Änderungen gespeichert")
         }
@@ -125,7 +137,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     /**
      * Imports tasks from a backup. To avoid surprise sends, one-time emails that were already
-     * sent are skipped and those whose time has passed are imported switched off.
+     * sent are skipped and those whose time has passed are imported switched off. Tasks that are
+     * already in the app are skipped too, otherwise every mail would go out twice.
      */
     fun importTasks(uri: Uri) {
         viewModelScope.launch(Dispatchers.IO) {
@@ -135,25 +148,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 return@launch
             }
             val now = System.currentTimeMillis()
+            val existing = repo.getAll()
             var added = 0
+            var duplicates = 0
             var missingAttachments = 0
             imported.forEach { task ->
                 if (task.scheduleType == ScheduleType.ONCE && task.status == EmailStatus.SENT) return@forEach
                 val attachmentOk = task.attachmentPath.isBlank() || File(task.attachmentPath).exists()
-                if (!attachmentOk) missingAttachments++
                 val pastDue = task.scheduleType == ScheduleType.ONCE && task.scheduledTimeMs < now
-                val saved = repo.save(
-                    task.copy(
-                        id = 0,
-                        status = EmailStatus.PENDING,
-                        isEnabled = task.isEnabled && !pastDue,
-                        lastErrorMessage = "",
-                        lastSentTimeMs = 0L,
-                        smtpAccountId = 0, // account ids from another device mean nothing here
-                        attachmentPath = if (attachmentOk) task.attachmentPath else "",
-                        attachmentName = if (attachmentOk) task.attachmentName else ""
-                    )
+                val new = task.copy(
+                    id = 0,
+                    status = EmailStatus.PENDING,
+                    isEnabled = task.isEnabled && !pastDue,
+                    lastErrorMessage = "",
+                    lastSentTimeMs = 0L,
+                    smtpAccountId = 0, // account ids from another device mean nothing here
+                    attachmentPath = if (attachmentOk) task.attachmentPath else "",
+                    attachmentName = if (attachmentOk) task.attachmentName else ""
                 )
+                if (existing.any { it.isSameMailAs(new) }) {
+                    duplicates++
+                    return@forEach
+                }
+                if (!attachmentOk) missingAttachments++
+                val saved = repo.save(new)
                 EmailScheduler.schedule(app, saved)
                 added++
             }
@@ -161,6 +179,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _messages.send(
                 buildString {
                     append(if (added == 1) "1 E-Mail importiert" else "$added E-Mails importiert")
+                    if (duplicates > 0) append(" · $duplicates schon vorhanden")
                     if (missingAttachments > 0) append(" · $missingAttachments Anhänge fehlen")
                 }
             )

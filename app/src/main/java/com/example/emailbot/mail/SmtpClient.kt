@@ -63,8 +63,13 @@ object SmtpClient {
         session(smtp).transport.use { it.connect() }
     }
 
-    /** Throws [PermanentSendException] for errors a retry can't fix, [MessagingException] otherwise. */
-    fun send(task: EmailTask, smtp: SmtpSettings) {
+    /**
+     * Throws [PermanentSendException] for errors a retry can't fix, [MessagingException] otherwise.
+     *
+     * [messageId] must be the same for every attempt of one send. If the connection breaks after the server
+     * took the mail, the next attempt then carries the same Message-ID and mail servers can drop the double.
+     */
+    fun send(task: EmailTask, smtp: SmtpSettings, messageId: String) {
         if (smtp.username.isBlank() || smtp.host.isBlank()) {
             throw PermanentSendException("Das SMTP-Konto ist unvollständig eingerichtet.")
         }
@@ -75,7 +80,10 @@ object SmtpClient {
         }
 
         val session = session(smtp)
-        val message = MimeMessage(session).apply {
+        val domain = smtp.username.trim().substringAfter('@', "").ifBlank { "emailbot" }
+        val message = object : MimeMessage(session) {
+            override fun updateMessageID() = setHeader("Message-ID", "<$messageId@$domain>")
+        }.apply {
             setFrom(
                 if (smtp.fromName.isNotBlank()) InternetAddress(smtp.username.trim(), smtp.fromName, "UTF-8")
                 else InternetAddress(smtp.username.trim())

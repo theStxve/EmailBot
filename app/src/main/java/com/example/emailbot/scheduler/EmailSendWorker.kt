@@ -40,6 +40,17 @@ class EmailSendWorker(
 
     private val repo = EmailTaskRepository(applicationContext)
 
+    /**
+     * Failed send attempts per task, stored as "<job id>:<count>". [runAttemptCount] doesn't fit:
+     * it also counts the runs that only waited for the battery.
+     */
+    private val attempts = applicationContext.getSharedPreferences("send_attempts", Context.MODE_PRIVATE)
+
+    private fun failedAttempts(taskId: Int): Int {
+        val (jobId, count) = attempts.getString(taskId.toString(), null)?.split(':') ?: return 0
+        return if (jobId == id.toString()) count.toInt() else 0
+    }
+
     /** Only used for expedited work on Android 11 and older. */
     override suspend fun getForegroundInfo(): ForegroundInfo {
         Notifications.createChannels(applicationContext)
@@ -55,6 +66,10 @@ class EmailSendWorker(
             if (!task.isEnabled) return@withContext Result.success()
             // A one-time task that was already sent (e.g. via "send now") must never go out twice.
             if (task.scheduleType == ScheduleType.ONCE && task.status == EmailStatus.SENT) {
+                return@withContext Result.success()
+            }
+            // Postponed while this job was still waiting: the new alarm takes care of it.
+            if (task.scheduleType == ScheduleType.ONCE && task.scheduledTimeMs > System.currentTimeMillis()) {
                 return@withContext Result.success()
             }
             if (task.requireMinBattery > 0) {
@@ -76,15 +91,18 @@ class EmailSendWorker(
             )
 
         try {
-            SmtpClient.send(task, smtp)
+            // The job id stays the same for every attempt, so a repeated mail can be recognised as the same one.
+            SmtpClient.send(task, smtp, messageId = id.toString())
         } catch (e: PermanentSendException) {
             return@withContext fail(task, SmtpClient.describe(e))
         } catch (e: Exception) {
-            Log.w(TAG, "Send failed for task $taskId (attempt ${runAttemptCount + 1})", e)
+            val attempt = failedAttempts(taskId) + 1
+            Log.w(TAG, "Send failed for task $taskId (attempt $attempt)", e)
             val reason = SmtpClient.describe(e)
-            if (runAttemptCount < MAX_RETRIES) {
+            if (attempt <= MAX_RETRIES) {
+                attempts.edit().putString(taskId.toString(), "$id:$attempt").apply()
                 repo.update(taskId) {
-                    it.copy(lastErrorMessage = "Versuch ${runAttemptCount + 1} fehlgeschlagen, neuer Versuch folgt: $reason")
+                    it.copy(lastErrorMessage = "Versuch $attempt fehlgeschlagen, neuer Versuch folgt: $reason")
                 }
                 return@withContext Result.retry()
             }
@@ -96,6 +114,7 @@ class EmailSendWorker(
     }
 
     private suspend fun succeed(task: EmailTask) {
+        attempts.edit().remove(task.id.toString()).apply()
         val now = System.currentTimeMillis()
         val once = task.scheduleType == ScheduleType.ONCE
         repo.update(task.id) {
@@ -113,24 +132,10 @@ class EmailSendWorker(
     }
 
     private suspend fun fail(task: EmailTask, error: String): Result {
-        val now = System.currentTimeMillis()
-        repo.update(task.id) { it.copy(status = EmailStatus.FAILED, lastErrorMessage = error) }
-        repo.addLog(task.toLog(EmailStatus.FAILED, now, error))
-        Notifications.createChannels(applicationContext)
-        Notifications.showFailure(applicationContext, task.id, task.displayTitle, error)
-        EmailBotWidgetUpdater.update(applicationContext)
+        attempts.edit().remove(task.id.toString()).apply()
+        recordFailure(applicationContext, task, error)
         return Result.failure()
     }
-
-    private fun EmailTask.toLog(status: EmailStatus, time: Long, error: String = "") = EmailLog(
-        taskId = id,
-        taskLabel = label,
-        recipient = recipientTo,
-        subject = subject,
-        sentTimeMs = time,
-        status = status,
-        errorMessage = error
-    )
 
     private fun batteryLevel(): Int {
         val intent = applicationContext.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
@@ -139,3 +144,23 @@ class EmailSendWorker(
         return if (level >= 0 && scale > 0) level * 100 / scale else 100
     }
 }
+
+/** Marks [task] as failed and tells the user: on its card, in the log and as a notification. */
+internal suspend fun recordFailure(context: Context, task: EmailTask, error: String) {
+    val repo = EmailTaskRepository(context)
+    repo.update(task.id) { it.copy(status = EmailStatus.FAILED, lastErrorMessage = error) }
+    repo.addLog(task.toLog(EmailStatus.FAILED, System.currentTimeMillis(), error))
+    Notifications.createChannels(context)
+    Notifications.showFailure(context, task.id, task.displayTitle, error)
+    EmailBotWidgetUpdater.update(context)
+}
+
+private fun EmailTask.toLog(status: EmailStatus, time: Long, error: String = "") = EmailLog(
+    taskId = id,
+    taskLabel = label,
+    recipient = recipientTo,
+    subject = subject,
+    sentTimeMs = time,
+    status = status,
+    errorMessage = error
+)

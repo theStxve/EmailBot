@@ -60,5 +60,19 @@ val EmailTask.isActive: Boolean
         EmailStatus.SENT, EmailStatus.PAUSED -> false
     }
 
+/** True if both tasks send the same mail at the same time(s). State, account, label and send conditions don't matter. */
+fun EmailTask.isSameMailAs(other: EmailTask): Boolean =
+    recipientTo == other.recipientTo && recipientCc == other.recipientCc && recipientBcc == other.recipientBcc &&
+        subject == other.subject && body == other.body && attachmentName == other.attachmentName &&
+        hasSameScheduleAs(other)
+
+fun EmailTask.hasSameScheduleAs(other: EmailTask): Boolean =
+    scheduleType == other.scheduleType && when (scheduleType) {
+        ScheduleType.ONCE -> scheduledTimeMs == other.scheduledTimeMs
+        ScheduleType.PERIODIC -> scheduledTimeMs == other.scheduledTimeMs && intervalMinutes == other.intervalMinutes
+        ScheduleType.CRON ->
+            cronDayOfWeek == other.cronDayOfWeek && cronHour == other.cronHour && cronMinute == other.cronMinute
+    }
+
 val EmailTask.displayTitle: String
     get() = label.ifBlank { subject.ifBlank { "(kein Betreff)" } }

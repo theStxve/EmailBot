@@ -15,9 +15,15 @@ import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import androidx.work.workDataOf
 import com.example.emailbot.data.EmailTask
+import com.example.emailbot.data.EmailTaskRepository
 import com.example.emailbot.data.MIN_INTERVAL_MINUTES
 import com.example.emailbot.data.ScheduleType
 import com.example.emailbot.data.isActive
+import com.example.emailbot.data.isRecurring
+import com.example.emailbot.ui.formatDateLong
+import com.example.emailbot.ui.formatTime
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.util.Calendar
 import java.util.concurrent.TimeUnit
 
@@ -26,6 +32,14 @@ object EmailScheduler {
     private const val REQ_CODE_BASE = 10000
     const val EXTRA_TASK_ID = "task_id"
     const val EXTRA_MANUAL  = "manual"
+
+    /** A missed recurring send is only made up for within this time. A much later mail could come as a surprise. */
+    private const val CATCH_UP_MS = 12 * 60 * 60_000L
+
+    private val rescheduleLock = Mutex()
+
+    /** Planned time of the registered alarm per recurring task. Not backed up: it only means something on this device. */
+    private fun plannedRuns(context: Context) = context.getSharedPreferences("planned_runs", Context.MODE_PRIVATE)
 
     fun workName(taskId: Int) = "email_send_$taskId"
 
@@ -45,10 +59,62 @@ object EmailScheduler {
         } else {
             alarmManager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, pending)
         }
+        if (task.isRecurring) plannedRuns(context).edit().putLong(task.id.toString(), triggerAt).apply()
     }
+
+    /**
+     * Re-registers the alarms of all active tasks.
+     *
+     * With [checkMissed], a recurring send whose time passed without an alarm (phone off, app
+     * force-stopped) is made up for once, or reported if it was more than [CATCH_UP_MS] ago.
+     */
+    suspend fun rescheduleAll(context: Context, checkMissed: Boolean) = rescheduleLock.withLock {
+        val now = System.currentTimeMillis()
+        EmailTaskRepository(context).getActiveTasks().forEach { task ->
+            val planned = plannedRuns(context).getLong(task.id.toString(), 0L)
+            val missed = if (checkMissed) missedRunMs(task, planned, now) else null
+            schedule(context, task)
+            when {
+                missed == null -> Unit
+                now - missed <= CATCH_UP_MS -> enqueueSend(context, task, manual = false)
+                else -> recordFailure(
+                    context, task,
+                    "Verpasst: ${formatDateLong(missed)}, ${formatTime(missed)} Uhr. Das Handy war aus oder die App gestoppt."
+                )
+            }
+        }
+    }
+
+    /** The latest run of a recurring task that should have happened by [now], if the alarm for [plannedMs] never fired. */
+    fun missedRunMs(task: EmailTask, plannedMs: Long, now: Long): Long? {
+        if (!task.isRecurring || plannedMs !in 1..now) return null
+        val latest = Calendar.getInstance().apply { timeInMillis = nextTriggerMs(task, now) }
+        when {
+            task.scheduleType == ScheduleType.PERIODIC -> latest.timeInMillis -= intervalMs(task)
+            task.cronDayOfWeek == -1 -> latest.add(Calendar.DAY_OF_YEAR, -1)
+            else -> latest.add(Calendar.DAY_OF_YEAR, -7)
+        }
+        return latest.timeInMillis.coerceIn(plannedMs, now)
+    }
+
+    private fun intervalMs(task: EmailTask): Long =
+        (task.intervalMinutes.coerceAtLeast(MIN_INTERVAL_MINUTES) * 60_000.0).toLong()
 
     fun cancel(context: Context, taskId: Int) {
         context.getSystemService(AlarmManager::class.java).cancel(buildPendingIntent(context, taskId))
+        plannedRuns(context).edit().remove(taskId.toString()).apply()
+    }
+
+    /**
+     * Drops a send that still waits for its conditions or for the next attempt. A send in progress is left alone.
+     * Returns true if there was one. Blocks, so don't call it on the main thread.
+     */
+    fun cancelWaitingSend(context: Context, taskId: Int): Boolean {
+        val wm = WorkManager.getInstance(context)
+        val states = wm.getWorkInfosForUniqueWork(workName(taskId)).get().map { it.state }
+        if (WorkInfo.State.RUNNING in states || states.all { it.isFinished }) return false
+        wm.cancelUniqueWork(workName(taskId)).result.get()
+        return true
     }
 
     /**
@@ -60,7 +126,7 @@ object EmailScheduler {
             ScheduleType.ONCE -> task.scheduledTimeMs
 
             ScheduleType.PERIODIC -> {
-                val intervalMs = (task.intervalMinutes.coerceAtLeast(MIN_INTERVAL_MINUTES) * 60_000.0).toLong()
+                val intervalMs = intervalMs(task)
                 val start = task.scheduledTimeMs
                 if (start > now) start
                 else start + ((now - start) / intervalMs + 1) * intervalMs

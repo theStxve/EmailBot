@@ -4,6 +4,7 @@ import com.example.emailbot.data.EmailTask
 import com.example.emailbot.data.ScheduleType
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -99,5 +100,25 @@ class EmailSchedulerTest {
         val saturdayEvening = at(2027, 3, 27, 22, 0)
         val task = EmailTask(scheduleType = ScheduleType.CRON, cronDayOfWeek = -1, cronHour = 9, cronMinute = 0)
         assertEquals(at(2027, 3, 28, 9, 0), EmailScheduler.nextTriggerMs(task, saturdayEvening))
+    }
+
+    @Test fun missed_alarmStillAhead_orUnknown_isNothing() {
+        val task = EmailTask(scheduleType = ScheduleType.CRON, cronDayOfWeek = -1, cronHour = 9)
+        assertNull(EmailScheduler.missedRunMs(task, at(2026, 11, 12, 9, 0), wednesdayNoon))
+        assertNull(EmailScheduler.missedRunMs(task, 0L, wednesdayNoon))
+    }
+
+    @Test fun missed_oneTimeTask_isNothing_becauseItsAlarmFiresAnyway() {
+        val task = EmailTask(scheduleType = ScheduleType.ONCE, scheduledTimeMs = wednesdayNoon - minute)
+        assertNull(EmailScheduler.missedRunMs(task, wednesdayNoon - minute, wednesdayNoon))
+    }
+
+    @Test fun missed_severalRuns_returnsTheLatest() {
+        val daily = EmailTask(scheduleType = ScheduleType.CRON, cronDayOfWeek = -1, cronHour = 9)
+        assertEquals(at(2026, 11, 11, 9, 0), EmailScheduler.missedRunMs(daily, at(2026, 11, 8, 9, 0), wednesdayNoon))
+        val weekly = daily.copy(cronDayOfWeek = 0)
+        assertEquals(at(2026, 11, 9, 9, 0), EmailScheduler.missedRunMs(weekly, at(2026, 11, 2, 9, 0), wednesdayNoon))
+        val hourly = EmailTask(scheduleType = ScheduleType.PERIODIC, scheduledTimeMs = at(2026, 11, 10, 9, 30), intervalMinutes = 60.0)
+        assertEquals(at(2026, 11, 11, 11, 30), EmailScheduler.missedRunMs(hourly, at(2026, 11, 11, 8, 30), wednesdayNoon))
     }
 }

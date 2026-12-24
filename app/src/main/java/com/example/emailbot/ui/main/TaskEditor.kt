@@ -1,5 +1,6 @@
 package com.example.emailbot.ui.main
 
+import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -106,6 +107,9 @@ import com.example.emailbot.ui.formatDateLong
 import com.example.emailbot.ui.formatInterval
 import com.example.emailbot.ui.formatTime
 import com.example.emailbot.util.AttachmentHelper
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.withContext
 import java.util.Calendar
 import java.util.TimeZone
 
@@ -153,6 +157,8 @@ fun TaskEditor(
     var attachmentPath by rememberSaveable { mutableStateOf(initial?.attachmentPath ?: "") }
     var attachmentName by rememberSaveable { mutableStateOf(initial?.attachmentName ?: "") }
     val newAttachments = remember { mutableStateListOf<String>() }
+    /** File that is being copied into the app. Saveable, so the copy starts again after a rotation. */
+    var loadingUri by rememberSaveable { mutableStateOf<String?>(null) }
 
     var requireWifi by rememberSaveable { mutableStateOf(initial?.requireWifi ?: false) }
     var requireCharging by rememberSaveable { mutableStateOf(initial?.requireCharging ?: false) }
@@ -221,6 +227,10 @@ fun TaskEditor(
 
     fun save() {
         showErrors = true
+        if (loadingUri != null) {
+            Toast.makeText(context, "Der Anhang wird noch geladen", Toast.LENGTH_SHORT).show()
+            return
+        }
         if (!isValid) {
             Toast.makeText(context, "Bitte die markierten Felder prüfen", Toast.LENGTH_SHORT).show()
             return
@@ -232,8 +242,16 @@ fun TaskEditor(
     }
 
     val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri == null) return@rememberLauncherForActivityResult
-        val result = AttachmentHelper.copyToInternalStorage(context, uri)
+        if (uri != null) loadingUri = uri.toString()
+    }
+    LaunchedEffect(loadingUri) {
+        val uri = loadingUri?.let(Uri::parse) ?: return@LaunchedEffect
+        val result = withContext(Dispatchers.IO) {
+            val copy = AttachmentHelper.copyToInternalStorage(context, uri)
+            // The editor was closed in the meantime: nobody needs the copy any more.
+            if (copy != null && !isActive) AttachmentHelper.deleteAttachment(copy.first)
+            copy
+        }
         if (result == null) {
             Toast.makeText(context, "Datei konnte nicht geladen werden", Toast.LENGTH_SHORT).show()
         } else {
@@ -241,6 +259,7 @@ fun TaskEditor(
             attachmentName = result.second
             newAttachments += result.first
         }
+        loadingUri = null
     }
 
     Dialog(
@@ -349,10 +368,10 @@ fun TaskEditor(
                             }
                         }
                     } else {
-                        OutlinedButton(onClick = { filePicker.launch(arrayOf("*/*")) }) {
+                        OutlinedButton(onClick = { filePicker.launch(arrayOf("*/*")) }, enabled = loadingUri == null) {
                             Icon(Icons.Outlined.AttachFile, null, Modifier.size(18.dp))
                             Spacer(Modifier.width(8.dp))
-                            Text("Datei anhängen")
+                            Text(if (loadingUri == null) "Datei anhängen" else "Anhang wird geladen …")
                         }
                     }
                 }
